@@ -12,7 +12,7 @@ use crate::resources::{
 };
 
 /// The SDK version, sent in the `User-Agent` header.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.1.0";
 
 const DEFAULT_BASE_URL: &str = "https://ma.manza.finance";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
