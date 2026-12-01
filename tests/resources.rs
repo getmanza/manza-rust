@@ -5,7 +5,9 @@ mod common;
 
 use common::{fixture_id, ReplayServer};
 use manza::transfer_authorization::{payee_for, sign, signature_input, SignatureFields};
-use manza::{Client, Error, ErrorKind};
+use manza::{
+    Client, Error, ErrorKind, ListParams, WebhookDeliveryListParams, WebhookListenerParams,
+};
 use serde_json::json;
 
 fn replay_client(server: &ReplayServer) -> Client {
@@ -108,8 +110,8 @@ fn invoices_create() {
             "customer_id": fixture_id("MANZA_FIXTURE_CUSTOMER_ID"),
             "account_id": fixture_id("MANZA_FIXTURE_ACCOUNT_ID"),
             "currency_code": "MAD",
-            "issue_date": "2026-11-14",
-            "due_date": "2026-12-14",
+            "issue_date": "2026-12-01",
+            "due_date": "2026-12-31",
             "generate_payment_link": true,
             "items": [
                 { "description": "SDK fixture line", "quantity": 1, "unit_price": "100.00" }
@@ -217,6 +219,35 @@ fn invoices_update() {
     );
 }
 
+// A reference holds at most 64 characters; a longer one is refused and
+// nothing is created.
+#[test]
+fn invoices_create_with_a_reference_over_64_characters() {
+    let server = ReplayServer::start(&["invoices/create_long_reference"]);
+    let client = replay_client(&server);
+
+    let err = client
+        .invoices()
+        .create(&json!({
+            "customer_id": fixture_id("MANZA_FIXTURE_CUSTOMER_ID"),
+            "account_id": fixture_id("MANZA_FIXTURE_ACCOUNT_ID"),
+            "currency_code": "MAD",
+            "issue_date": "2026-12-01",
+            "due_date": "2026-12-31",
+            "reference": "R".repeat(65),
+            "items": [
+                { "description": "SDK fixture line", "quantity": 1, "unit_price": "100.00" }
+            ],
+        }))
+        .expect_err("expected a validation error");
+    let Error::Api(e) = err else {
+        panic!("expected Error::Api, got {err:?}")
+    };
+    assert_eq!(e.kind, ErrorKind::Validation);
+    assert_eq!(e.status, 422);
+    assert_eq!(e.param.as_deref(), Some("reference"));
+}
+
 #[test]
 fn payment_links() {
     let server = ReplayServer::start(&[
@@ -250,6 +281,23 @@ fn payment_links() {
         .expect("payment links cancel");
 }
 
+// Read-only, so it can share the get cassette.
+#[test]
+fn payment_links_get_reversal_fields() {
+    let server = ReplayServer::start(&["payment_links/get"]);
+    let client = replay_client(&server);
+
+    let resp = client
+        .payment_links()
+        .get(fixture_id("MANZA_FIXTURE_PAYMENT_LINK_ID"))
+        .expect("payment links get");
+    assert!(
+        resp.body["reversed_amount"].is_string(),
+        "expected a string reversed_amount, got {:?}",
+        resp.body["reversed_amount"]
+    );
+}
+
 #[test]
 fn checkout_sessions() {
     let server = ReplayServer::start(&["checkout_sessions/get"]);
@@ -266,6 +314,24 @@ fn checkout_sessions() {
     );
 }
 
+// Read-only, so it can share the get cassette. The fixture session is never
+// paid: its `transaction`, and so `transaction.reversals`, is null.
+#[test]
+fn checkout_sessions_get_reversal_fields() {
+    let server = ReplayServer::start(&["checkout_sessions/get"]);
+    let client = replay_client(&server);
+
+    let resp = client
+        .checkout_sessions()
+        .get(fixture_id("MANZA_FIXTURE_CHECKOUT_SESSION_ID"))
+        .expect("checkout sessions get");
+    assert!(
+        resp.body["reversed_amount"].is_string(),
+        "expected a string reversed_amount, got {:?}",
+        resp.body["reversed_amount"]
+    );
+}
+
 #[test]
 fn webhook_endpoints() {
     let server = ReplayServer::start(&["webhook_endpoints/list", "webhook_endpoints/get"]);
@@ -279,6 +345,184 @@ fn webhook_endpoints() {
         .webhook_endpoints()
         .get(fixture_id("MANZA_FIXTURE_WEBHOOK_ID"))
         .expect("webhook endpoints get");
+}
+
+// The seeded endpoint has no failed delivery yet (one fails only after ~28h
+// of retries), so this records the answer's shape with count 0.
+#[test]
+fn webhook_endpoints_retry_failed() {
+    let server = ReplayServer::start(&["webhook_endpoints/retry_failed"]);
+    let client = replay_client(&server);
+
+    let resp = client
+        .webhook_endpoints()
+        .retry_failed(fixture_id("MANZA_FIXTURE_WEBHOOK_ID"))
+        .expect("webhook endpoints retry_failed");
+    assert_eq!(resp.status, 202);
+    assert_eq!(resp.body, json!({ "status": "queued", "count": 0 }));
+}
+
+#[test]
+fn webhook_endpoints_retry_failed_on_a_disabled_endpoint() {
+    let server = ReplayServer::start(&["webhook_endpoints/retry_failed_disabled"]);
+    let client = replay_client(&server);
+
+    let err = client
+        .webhook_endpoints()
+        .retry_failed(fixture_id("MANZA_FIXTURE_DISABLED_WEBHOOK_ID"))
+        .expect_err("expected a state error");
+    let Error::Api(e) = err else {
+        panic!("expected Error::Api, got {err:?}")
+    };
+    assert_eq!(e.kind, ErrorKind::Validation);
+    assert_eq!(e.status, 422);
+    assert_eq!(e.error_type.as_deref(), Some("state_error"));
+}
+
+// The seed sends a test ping to MANZA_FIXTURE_WEBHOOK_ID and keeps its
+// delivery id. A delivery fails only after its last retry, about 28h later,
+// so at record time it is pending or succeeded: the retry cassette records
+// the refusal, not the 202 (tests/stubbed.rs covers that answer).
+#[test]
+fn webhook_deliveries_list() {
+    let server = ReplayServer::start(&["webhook_deliveries/list"]);
+    let client = replay_client(&server);
+
+    let page = client
+        .webhook_deliveries()
+        .list(
+            fixture_id("MANZA_FIXTURE_WEBHOOK_ID"),
+            WebhookDeliveryListParams {
+                list: ListParams {
+                    limit: Some(10),
+                    cursor: None,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("webhook deliveries list");
+    let delivery = page
+        .data
+        .iter()
+        .find(|d| d["id"] == fixture_id("MANZA_FIXTURE_WEBHOOK_DELIVERY_ID"))
+        .expect("the seeded delivery");
+    assert_eq!(
+        delivery["endpoint_id"].as_str(),
+        Some(fixture_id("MANZA_FIXTURE_WEBHOOK_ID"))
+    );
+    assert!(delivery["event_type"].is_string());
+    assert!(delivery["status"].is_string());
+    assert!(delivery["attempts"].is_u64());
+    assert!(delivery["max_attempts"].is_u64());
+    assert!(!delivery.contains_key("payload"));
+}
+
+#[test]
+fn webhook_deliveries_list_with_an_unknown_status() {
+    let server = ReplayServer::start(&["webhook_deliveries/list_invalid_status"]);
+    let client = replay_client(&server);
+
+    let err = client
+        .webhook_deliveries()
+        .list(
+            fixture_id("MANZA_FIXTURE_WEBHOOK_ID"),
+            WebhookDeliveryListParams {
+                status: Some("bounced".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect_err("expected a validation error");
+    let Error::Api(e) = err else {
+        panic!("expected Error::Api, got {err:?}")
+    };
+    assert_eq!(e.kind, ErrorKind::Validation);
+    assert_eq!(e.status, 400);
+    assert_eq!(e.param.as_deref(), Some("status"));
+}
+
+#[test]
+fn webhook_deliveries_get() {
+    let server = ReplayServer::start(&["webhook_deliveries/get"]);
+    let client = replay_client(&server);
+
+    let resp = client
+        .webhook_deliveries()
+        .get(fixture_id("MANZA_FIXTURE_WEBHOOK_DELIVERY_ID"))
+        .expect("webhook deliveries get");
+    assert_eq!(
+        resp.body["id"].as_str(),
+        Some(fixture_id("MANZA_FIXTURE_WEBHOOK_DELIVERY_ID"))
+    );
+    assert!(resp.body["payload"].is_object());
+    assert!(resp.body.as_object().unwrap().contains_key("response_body"));
+}
+
+#[test]
+fn webhook_deliveries_retry_on_a_delivery_that_has_not_failed() {
+    let server = ReplayServer::start(&["webhook_deliveries/retry_not_failed"]);
+    let client = replay_client(&server);
+
+    let err = client
+        .webhook_deliveries()
+        .retry(fixture_id("MANZA_FIXTURE_WEBHOOK_DELIVERY_ID"))
+        .expect_err("expected a state error");
+    let Error::Api(e) = err else {
+        panic!("expected Error::Api, got {err:?}")
+    };
+    assert_eq!(e.kind, ErrorKind::Validation);
+    assert_eq!(e.status, 422);
+    assert_eq!(e.error_type.as_deref(), Some("state_error"));
+    assert_eq!(e.message, "Only failed deliveries can be retried");
+}
+
+// Listen sessions (beta). There is no list endpoint, so teardown cannot find a
+// session: every test that opens one closes it in the same cassette (an
+// entity holds at most 10 open sessions, each for 12 hours). The stream
+// itself is tested against a local socket (src/webhook_listener_stream/tests.rs).
+#[test]
+fn webhook_listeners_create() {
+    let server = ReplayServer::start(&["webhook_listeners/create"]);
+    let client = replay_client(&server);
+
+    let resp = client
+        .webhook_listeners()
+        .create(&WebhookListenerParams {
+            events: vec!["payment_link.paid".to_owned()],
+            authorizer: false,
+        })
+        .expect("webhook listeners create");
+    assert_eq!(resp.status, 201);
+    assert!(resp.body["id"].is_string());
+    assert_eq!(resp.body["events"], json!(["payment_link.paid"]));
+    assert_eq!(resp.body["authorizer"], json!(false));
+    assert!(resp.body["expires_at"].is_string());
+    assert!(resp.body["signing_secret"].is_string());
+    let stream_url = resp.body["stream_url"].as_str().expect("stream_url");
+    let (_, token) = stream_url
+        .split_once("/api/webhook_listeners/stream/")
+        .expect("a stream URL on the listen mount");
+    assert!(!token.is_empty());
+
+    client
+        .webhook_listeners()
+        .close(resp.body["id"].as_str().unwrap())
+        .expect("webhook listeners close");
+}
+
+#[test]
+fn webhook_listeners_close() {
+    let server = ReplayServer::start(&["webhook_listeners/close"]);
+    let client = replay_client(&server);
+
+    let created = client
+        .webhook_listeners()
+        .create(&Default::default())
+        .expect("webhook listeners create");
+    let closed = client
+        .webhook_listeners()
+        .close(created.body["id"].as_str().expect("id"))
+        .expect("webhook listeners close");
+    assert_eq!(closed.status, 204);
 }
 
 #[test]

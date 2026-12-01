@@ -25,8 +25,11 @@ mod env;
 mod error;
 mod page;
 mod resources;
+pub mod reversal;
 pub mod transfer_authorization;
 pub mod webhook;
+pub mod webhook_events;
+mod webhook_listener_stream;
 
 pub use client::{Client, ClientBuilder, Response, VERSION};
 pub use error::{ApiError, Error, ErrorKind};
@@ -34,7 +37,11 @@ pub use page::{ListParams, Page, MAX_PER_PAGE};
 pub use resources::{
     AccountListParams, Accounts, Attributes, Beneficiaries, CheckoutSessions, CustomerListParams,
     Customers, Entity, InvoiceListParams, Invoices, PayeeTrustRequests, PaymentLinkListParams,
-    PaymentLinks, Payments, TransactionListParams, TransferAuthorizer, WebhookEndpoints,
+    PaymentLinks, Payments, TransactionListParams, TransferAuthorizer, WebhookDeliveries,
+    WebhookDeliveryListParams, WebhookEndpoints, WebhookListenerParams, WebhookListeners,
+};
+pub use webhook_listener_stream::{
+    ListenerClosed, ListenerEvent, ListenerFrame, WebhookListenerStream,
 };
 
 /// The former name of [`Payments`], kept for all of 1.x. It is the same

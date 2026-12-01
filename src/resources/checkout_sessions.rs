@@ -3,7 +3,11 @@ use crate::error::Error;
 use crate::resources::Attributes;
 
 /// One-off hosted checkout sessions. No list, update, or delete; sessions
-/// are created and inspected by id.
+/// are created and inspected by id. Responses carry `reversed_amount` (a
+/// decimal string: what refunds and chargebacks took back) and `transaction`:
+/// `null` until the session is paid, then the paying transaction, whose
+/// `reversals` lists each refund or chargeback (see
+/// [`reversal`](crate::reversal)).
 pub struct CheckoutSessions<'a> {
     pub(crate) client: &'a Client,
 }

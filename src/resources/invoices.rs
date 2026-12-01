@@ -57,7 +57,14 @@ impl Invoices<'_> {
     /// (`id`, `name`, `currency_code`, and `rib` in Morocco or
     /// `account_number` in South Africa) and `payment_link` once one exists.
     /// A plan that caps invoices answers
-    /// [`ErrorKind::PlanLimitReached`](crate::ErrorKind::PlanLimitReached).
+    /// [`ErrorKind::PlanLimitReached`](crate::ErrorKind::PlanLimitReached). A
+    /// `reference` over 64 characters is a 422
+    /// [`ErrorKind::Validation`](crate::ErrorKind::Validation) error with
+    /// `param` `reference`.
+    ///
+    /// A key holding `invoices:auto_approve` gets the invoice `approved` at
+    /// once; with a `send_to_email` it is also sent (`sent`, `sent_at` set),
+    /// without one it stays `approved` with `sent_at` `null`.
     pub fn create(&self, attributes: &Attributes) -> Result<Response, Error> {
         self.client.post("api/invoices", Some(attributes))
     }
@@ -77,12 +84,26 @@ impl Invoices<'_> {
     }
 
     /// Calls `POST /api/invoices/:id/send`.
+    ///
+    /// Emails an `approved` or `overdue` invoice (an overdue one stays
+    /// `overdue` and gets `sent_at`). An invoice without a usable
+    /// `send_to_email` is a 422
+    /// [`ErrorKind::Validation`](crate::ErrorKind::Validation) error with
+    /// `param` `send_to_email`, and is left as it was. The address can be set
+    /// only while the invoice is editable (`draft`, `pending_approval` or
+    /// `declined`: on [`create`](Self::create) or [`update`](Self::update));
+    /// an approved or overdue one without it can only be marked as paid or
+    /// cancelled.
     pub fn send(&self, id: &str) -> Result<Response, Error> {
         self.client
             .post(&format!("api/invoices/{}/send", encode_component(id)), None)
     }
 
     /// Calls `POST /api/invoices/:id/mark_as_paid`.
+    ///
+    /// Takes a `sent`, `overdue` or unsent `approved` invoice. A credit note
+    /// is a 422 [`ErrorKind::Validation`](crate::ErrorKind::Validation) error
+    /// (`state_error`).
     pub fn mark_as_paid(&self, id: &str) -> Result<Response, Error> {
         self.client.post(
             &format!("api/invoices/{}/mark_as_paid", encode_component(id)),
@@ -99,6 +120,14 @@ impl Invoices<'_> {
     }
 
     /// Calls `POST /api/invoices/:id/credit_note`.
+    ///
+    /// A credit note's `due_date` is always `null` (an update that sets one
+    /// is an [`ErrorKind::Validation`](crate::ErrorKind::Validation) error),
+    /// and its `status` is one of `draft`, `pending_approval`, `declined`,
+    /// `approved`, `sent` or `cancelled`. Cancelling one in
+    /// `pending_approval` is a 422
+    /// [`ErrorKind::Validation`](crate::ErrorKind::Validation) error
+    /// (`state_error`).
     pub fn credit_note(&self, id: &str) -> Result<Response, Error> {
         self.client.post(
             &format!("api/invoices/{}/credit_note", encode_component(id)),

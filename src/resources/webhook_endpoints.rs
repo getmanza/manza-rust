@@ -68,6 +68,23 @@ impl WebhookEndpoints<'_> {
         )
     }
 
+    /// Calls `POST /api/webhook_endpoints/:id/retry_failed`.
+    ///
+    /// Queues the endpoint's failed deliveries of the last 7 days again (at
+    /// most 500): 202 `{status: "queued", count}`. A disabled endpoint is a
+    /// 422 [`ErrorKind::Validation`](crate::ErrorKind::Validation) error
+    /// whose `error_type` is `state_error`. One delivery:
+    /// [`WebhookDeliveries::retry`](crate::WebhookDeliveries::retry).
+    pub fn retry_failed(&self, id: &str) -> Result<Response, Error> {
+        self.client.post(
+            &format!(
+                "api/webhook_endpoints/{}/retry_failed",
+                encode_component(id)
+            ),
+            None,
+        )
+    }
+
     /// Calls `POST /api/webhook_endpoints/:id/disable`.
     pub fn disable(&self, id: &str) -> Result<Response, Error> {
         self.client.post(
