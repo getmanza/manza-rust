@@ -1,0 +1,23 @@
+src/webhook_listener_stream.rs
+  s_2baa6de7b7fa82::t_70d919fe0a08fc 1-379,381-392,394-396,398-528
+tests/stubbed.rs
+  s_2baa6de7b7fa82::t_599af4f974c78e 1-81,86-87
+src/webhook_listener_stream/tests.rs
+  s_2baa6de7b7fa82::t_f52e67d3046c0f 1-475,477-494,496-589
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "d478b5bd807b44107c9a49dcdecd76622905544e",
+  "prompts": {},
+  "sessions": {
+    "s_2baa6de7b7fa82": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4431c293-ac8a-4abe-9103-ab44e850eaa9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "mhenrixon <mikael@mhenrixon.com>"
+    }
+  }
+}
