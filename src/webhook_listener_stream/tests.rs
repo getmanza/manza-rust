@@ -587,3 +587,74 @@ fn the_resource_reads_the_stream_url_of_the_create_response() {
     assert_eq!(frames, vec![closed("revoked")]);
     assert_eq!(server.requests()[0].path, TOKEN_PATH);
 }
+
+#[test]
+fn yields_the_frames_before_a_malformed_one_in_the_same_chunk_then_the_error() {
+    let mut data = webhook_data();
+    data["body"] = json!("");
+    let both = format!(
+        "{}{}",
+        webhook_frame("1"),
+        frame("webhook", &data.to_string(), Some("2"))
+    );
+    let server = SseStub::new(vec![stream(&[&both])]);
+    let (mut stream, _) = stream_for(&server, TOKEN_PATH, None);
+
+    let first = stream.next().unwrap().expect("the valid frame first");
+    assert!(matches!(first, ListenerFrame::Event(ref e) if e.stream_id.as_deref() == Some("1")));
+    let e = api_error(stream.next().unwrap().unwrap_err());
+    assert!(
+        e.message.contains(r#"malformed webhook frame "2""#),
+        "{}",
+        e.message
+    );
+    assert!(stream.next().is_none());
+}
+
+#[test]
+fn a_connection_that_stayed_up_resets_the_backoff_without_a_webhook() {
+    let server = SseStub::new(vec![
+        stream(&[": heartbeat\n\n"]),
+        Box::new(|socket: &mut TcpStream| {
+            let _ = socket.write_all(STREAM_HEADER.as_bytes());
+            let _ = socket.write_all(b": heartbeat\n\n");
+            let _ = socket.flush();
+            std::thread::sleep(Duration::from_millis(150));
+        }),
+        stream(&[&closed_frame()]),
+    ]);
+    let (mut stream, waits) = stream_for(&server, TOKEN_PATH, None);
+    stream.healthy_after = Duration::from_millis(100);
+
+    drain(stream).expect("frames");
+
+    // The first drop doubles the backoff; the second connection stayed up
+    // past healthy_after, so its drop waits the initial backoff again.
+    assert_eq!(
+        *waits.lock().unwrap(),
+        vec![Duration::from_millis(500), Duration::from_millis(500)]
+    );
+}
+
+#[test]
+fn an_error_body_that_stalls_does_not_block_past_the_read_timeout() {
+    let server = SseStub::new(vec![Box::new(|socket: &mut TcpStream| {
+        let _ = socket.write_all(
+            b"HTTP/1.1 503 Status\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{",
+        );
+        let _ = socket.flush();
+        std::thread::sleep(Duration::from_millis(600));
+    })]);
+    let (mut stream, _) = stream_for(&server, TOKEN_PATH, None);
+    stream.read_timeout = Duration::from_millis(100);
+
+    let started = std::time::Instant::now();
+    let e = api_error(stream.next().unwrap().unwrap_err());
+
+    assert_eq!(e.kind, ErrorKind::Server);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}

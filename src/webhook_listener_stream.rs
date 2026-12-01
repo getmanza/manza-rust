@@ -21,6 +21,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(10);
 const CHUNK_SIZE: usize = 8 * 1024;
+/// A refused connect's error body is read up to this size.
+const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
 /// One `webhook` frame of a listen session's stream (beta).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,9 +83,11 @@ pub enum ListenerFrame {
 ///   data is not a JSON object.
 ///
 /// A 429, a 5xx or a transport error after the stream first opened is
-/// retried. Each connection is read on a background thread; dropping the
-/// iterator lets that thread end at its next read (the server's next
-/// heartbeat at the latest).
+/// retried. Each connection is read on a background thread, which ends at
+/// its next read once the iterator dropped the connection (the server's next
+/// heartbeat on a live socket). `ureq` has no per-read deadline, so on a
+/// half-open socket that read may never return: the thread and its socket
+/// then stay until the process exits, one per dead connection.
 pub struct WebhookListenerStream {
     client: Client,
     url: String,
@@ -100,13 +104,15 @@ pub struct WebhookListenerStream {
     failure: Option<Error>,
     done: bool,
     read_timeout: Duration,
+    /// A connection up this long is healthy and resets the backoff.
+    healthy_after: Duration,
     sleep: Box<dyn FnMut(Duration) + Send>,
 }
 
 impl fmt::Debug for WebhookListenerStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookListenerStream")
-            .field("url", &self.url)
+            // The URL is left out: it carries the signed stream token.
             .field("last_id", &self.last_id)
             .field("done", &self.done)
             .finish_non_exhaustive()
@@ -150,6 +156,7 @@ impl WebhookListenerStream {
             failure: None,
             done: false,
             read_timeout: READ_TIMEOUT,
+            healthy_after: BACKOFF_MAX,
             sleep: Box::new(std::thread::sleep),
         })
     }
@@ -179,7 +186,7 @@ impl WebhookListenerStream {
             return;
         };
         let mut wait = self.backoff;
-        if connection.delivered || connection.opened_at.elapsed() >= BACKOFF_MAX {
+        if connection.delivered || connection.opened_at.elapsed() >= self.healthy_after {
             self.backoff = BACKOFF_INITIAL;
             wait = BACKOFF_INITIAL;
         }
@@ -234,7 +241,7 @@ impl WebhookListenerStream {
             request = request.header("Last-Event-ID", id);
         }
 
-        let mut response = request
+        let response = request
             .call()
             .map_err(|e| Error::Connection(format!("stream connection failed: {e}")))?;
 
@@ -242,7 +249,7 @@ impl WebhookListenerStream {
         if !(200..300).contains(&status) {
             let request_id = header(&response, "x-request-id");
             let retry_after = header(&response, "retry-after").and_then(|v| v.parse().ok());
-            let bytes = response.body_mut().read_to_vec().unwrap_or_default();
+            let bytes = read_error_body(response.into_body(), self.read_timeout);
             let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             return Err(new_api_error(status, request_id, retry_after, parsed));
         }
@@ -338,6 +345,27 @@ impl Iterator for WebhookListenerStream {
     }
 }
 
+/// Reads a refused connect's body on a background thread, so a body that
+/// stalls after its headers cannot block the iterator past `timeout` (it is
+/// then treated as empty).
+fn read_error_body(body: ureq::Body, timeout: Duration) -> Vec<u8> {
+    let (sender, received) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("manza-listen-error".to_owned())
+        .spawn(move || {
+            let bytes = body
+                .into_with_config()
+                .limit(ERROR_BODY_LIMIT)
+                .read_to_vec()
+                .unwrap_or_default();
+            let _ = sender.send(bytes);
+        });
+    match spawned {
+        Ok(_) => received.recv_timeout(timeout).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// A 429, a 5xx or a transport error is retried once the stream has opened.
 fn retried(error: &Error) -> bool {
     match error {
@@ -391,9 +419,8 @@ fn target_url(base_url: &str, stream_url: &str) -> Result<String, Error> {
 
     let url = format!("{base_url}/{}", path_and_query.trim_start_matches('/'));
     url.parse::<ureq::http::Uri>().map_err(|_| {
-        Error::Configuration(format!(
-            "webhook listener stream_url is not a URL: {stream_url:?}"
-        ))
+        // The value is left out: it carries the signed stream token.
+        Error::Configuration("webhook listener stream_url is not a URL".to_owned())
     })?;
     Ok(url)
 }
