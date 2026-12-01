@@ -3,7 +3,9 @@ use crate::error::Error;
 use crate::page::{list_page, ListParams, Page};
 use crate::resources::{push_if_present, Attributes};
 
-/// Standalone payment links (not attached to an invoice).
+/// Standalone payment links (not attached to an invoice). Responses carry
+/// `reversed_amount`, a decimal string: what refunds and chargebacks took
+/// back from the link's payments.
 pub struct PaymentLinks<'a> {
     pub(crate) client: &'a Client,
 }

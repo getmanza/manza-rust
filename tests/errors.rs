@@ -129,3 +129,41 @@ fn plan_limit_reached_type_on_another_status_keeps_its_kind() {
     assert_eq!(e.limit_current, None);
     assert_eq!(e.limit_max, None);
 }
+
+// The API's body verbatim (getmanza/app app/controllers/api/base_controller.rb),
+// sent on every endpoint while staff keep the entity read-only. `ErrorKind` is
+// not `#[non_exhaustive]`, so the other SDKs' `EntityRestrictedError` (a
+// forbidden subclass) is a `Forbidden` error that answers `is_entity_restricted`.
+#[test]
+fn maps_403_entity_restricted_to_forbidden_that_is_entity_restricted() {
+    let e = api(error_for(
+        403,
+        r#"{"error":{"type":"entity_restricted","message":"Entity is restricted"}}"#,
+    ));
+    assert_eq!(e.kind, ErrorKind::Forbidden);
+    assert!(e.is_entity_restricted());
+    assert_eq!(e.status, 403);
+    assert_eq!(e.error_type.as_deref(), Some("entity_restricted"));
+    assert_eq!(e.message, "Entity is restricted");
+}
+
+#[test]
+fn keeps_any_other_403_a_plain_forbidden_error() {
+    let e = api(error_for(
+        403,
+        r#"{"error":{"type":"insufficient_scope","message":"Missing scope"}}"#,
+    ));
+    assert_eq!(e.kind, ErrorKind::Forbidden);
+    assert!(!e.is_entity_restricted());
+}
+
+// Only a 403 is the restriction: the same type on another status is not.
+#[test]
+fn entity_restricted_type_on_another_status_is_not_entity_restricted() {
+    let e = api(error_for(
+        422,
+        r#"{"error":{"type":"entity_restricted","message":"Entity is restricted"}}"#,
+    ));
+    assert_eq!(e.kind, ErrorKind::Validation);
+    assert!(!e.is_entity_restricted());
+}

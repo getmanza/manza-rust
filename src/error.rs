@@ -102,6 +102,19 @@ pub struct ApiError {
     pub body: serde_json::Value,
 }
 
+impl ApiError {
+    /// Whether this is the 403 the API answers on every endpoint while staff
+    /// keep the entity read-only (`error_type` `entity_restricted`): the
+    /// other SDKs' `EntityRestrictedError`, a forbidden subclass. Its
+    /// [`kind`](Self::kind) stays [`ErrorKind::Forbidden`], so a check for
+    /// `Forbidden` still matches it (`ErrorKind` is not `#[non_exhaustive]`,
+    /// and a new variant would break exhaustive matches). Retrying does not
+    /// help until the restriction is lifted; contact Manza support.
+    pub fn is_entity_restricted(&self) -> bool {
+        self.kind == ErrorKind::Forbidden && self.error_type.as_deref() == Some("entity_restricted")
+    }
+}
+
 /// Every error the SDK returns.
 #[derive(Debug)]
 pub enum Error {

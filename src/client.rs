@@ -7,7 +7,8 @@ use crate::env::env_setting;
 use crate::error::{new_api_error, Error};
 use crate::resources::{
     Accounts, Beneficiaries, CheckoutSessions, Customers, Entity, Invoices, PayeeTrustRequests,
-    PaymentLinks, Payments, TransferAuthorizer, WebhookEndpoints,
+    PaymentLinks, Payments, TransferAuthorizer, WebhookDeliveries, WebhookEndpoints,
+    WebhookListeners,
 };
 
 /// The SDK version, sent in the `User-Agent` header.
@@ -42,6 +43,7 @@ struct Inner {
     api_key: String,
     base_url: String,
     api_version: Option<String>,
+    timeout: Duration,
     agent: ureq::Agent,
 }
 
@@ -103,8 +105,9 @@ impl ClientBuilder {
             .api_version
             .or_else(|| env_setting("MANZA_API_VERSION", "ZAZU_API_VERSION"));
 
+        let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout.unwrap_or(DEFAULT_TIMEOUT)))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .build()
             .into();
@@ -114,6 +117,7 @@ impl ClientBuilder {
                 api_key,
                 base_url,
                 api_version,
+                timeout,
                 agent,
             }),
         })
@@ -243,6 +247,22 @@ impl Client {
         url
     }
 
+    pub(crate) fn api_key(&self) -> &str {
+        &self.inner.api_key
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.inner.base_url
+    }
+
+    pub(crate) fn api_version(&self) -> Option<&str> {
+        self.inner.api_version.as_deref()
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.inner.timeout
+    }
+
     pub(crate) fn get(&self, path: &str, query: &[(String, String)]) -> Result<Response, Error> {
         self.request(Method::Get, path, query, None)
     }
@@ -317,13 +337,24 @@ impl Client {
         self.payments()
     }
 
+    /// The deliveries of webhooks to an endpoint, and their retries.
+    pub fn webhook_deliveries(&self) -> WebhookDeliveries<'_> {
+        WebhookDeliveries { client: self }
+    }
+
     /// Webhook endpoint management.
     pub fn webhook_endpoints(&self) -> WebhookEndpoints<'_> {
         WebhookEndpoints { client: self }
     }
+
+    /// Listen sessions (beta): the entity's webhook events streamed to a
+    /// local tool over server-sent events, with no public endpoint.
+    pub fn webhook_listeners(&self) -> WebhookListeners<'_> {
+        WebhookListeners { client: self }
+    }
 }
 
-fn header(res: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+pub(crate) fn header(res: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
     res.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())

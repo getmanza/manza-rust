@@ -84,13 +84,84 @@ methods; an external account's `trusted` says whether it is a trusted payee),
 `authorize`, `decline`; a draft's `authorization` carries its `status` and
 `refusal_reason`), `transfer_authorizer` (`get`: `status`,
 `suspension_reason`, limits, `daily_authorized_total`, `trust_new_payees`,
-`new_payee_limit`; `ErrorKind::NotFound` when none is enrolled) and
-`webhook_endpoints`. Invoices take `account_id` (required on create) and
+`new_payee_limit`; `ErrorKind::NotFound` when none is enrolled),
+`webhook_deliveries`, `webhook_endpoints` and `webhook_listeners` (beta, below).
+Invoices take `account_id` (required on create) and
 `generate_payment_link` on `create` and `update`; `create_payment_link` was
 removed in 2.0.
 
+```rust
+use manza::{ListParams, WebhookDeliveryListParams};
+
+client.webhook_endpoints().retry_failed("01a0...")?; // 202 {status: "queued", count}: failed deliveries of the last 7 days
+
+let page = client.webhook_deliveries().list("01a0...", WebhookDeliveryListParams {
+    status: Some("failed".to_owned()),
+    ..Default::default()
+})?;                                              // an endpoint's deliveries
+client.webhook_deliveries().get("01a5...")?;     // adds payload and response_body
+client.webhook_deliveries().retry("01a5...")?;   // 202; a delivery that has not failed is ErrorKind::Validation (state_error)
+```
+
+`event_type` is an open string. `manza::webhook_events` names the reversal events
+(`PAYMENT_LINK_REFUNDED`, `CHECKOUT_SESSION_CHARGED_BACK`, …; the `*_DISPUTE_OPENED`
+ones are South Africa only, and every one is sent only to an endpoint that subscribes
+to it by name). Their `data.reversal`, and each entry of a checkout session's
+`transaction.reversals` (once paid; an unpaid session's `transaction` is `null`),
+carries open-string `kind`, `status` and `resolution`, with the values known today in
+`manza::reversal`. Payment links and checkout sessions carry `reversed_amount`.
+
 `transfer_drafts()` is a deprecated alias of `payments()`: same methods, and
 it calls `/api/payments` too. It stays for all of 1.x.
+
+## Listen sessions (beta)
+
+A copy of the entity's webhook events streamed to a local tool, with no public endpoint
+(what `manza listen` uses). Needs the `webhook_listeners:write` scope
+(`WebhookListeners::SCOPE`); `authorizer: true` also mirrors transfer-authorization
+challenges and needs `transfers:authorize`. Beta: this surface may change in a minor
+release.
+
+```rust
+use manza::{ListenerFrame, WebhookListenerParams};
+
+let listener = client.webhook_listeners().create(&WebhookListenerParams {
+    events: vec!["payment_link.paid".to_owned()], // empty = every event; 12h session
+    ..Default::default()
+})?;
+let stream_url = listener.body["stream_url"].as_str().unwrap_or_default();
+let secret = listener.body["signing_secret"].as_str().unwrap_or_default();
+
+for frame in client.webhook_listeners().stream(stream_url, None)? {
+    match frame? {
+        // id (delivery), event_type, event_id, body (the exact JSON text), stream_id
+        ListenerFrame::Event(event) => {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+                .to_string();
+            let signature = manza::webhook::sign(&event.body, &timestamp, secret);
+            // POST event.body to the local server with X-Manza-Signature / X-Manza-Timestamp
+        }
+        // reason: closed, revoked or key_changed; the stream ends here
+        ListenerFrame::Closed(closed) => eprintln!("listen session {:?}", closed.reason),
+        _ => {}
+    }
+}
+
+client.webhook_listeners().close(listener.body["id"].as_str().unwrap_or_default())?;
+```
+
+The stream reconnects a dropped (or 60s silent) connection with `Last-Event-ID` (0.5s
+to 10s backoff, honouring a 429's `Retry-After`), so no frame the server still keeps
+(about 5 minutes) is lost or repeated; pass `Some(stream_id)` as `last_event_id` to
+resume after a frame from an earlier run. It ends with an error on a refused connect
+(`ErrorKind::Forbidden` for the API's 403, which also answers a reconnect to an expired
+session, `ErrorKind::Authentication` for a 401, and on the first connect
+`ErrorKind::RateLimit` or `ErrorKind::Server` too), on a first connect that fails
+(`Error::Connection`), and on a malformed frame. The stream is read on the client's
+base URL (an absolute `stream_url` gives only its path), and a redirect is never
+followed, so the key never leaves the API host.
 
 ## Machine-authorized transfers
 
@@ -206,7 +277,9 @@ contract is one-to-one.
 Non-2xx responses come back as `manza::Error::Api` carrying `status`,
 `kind` (`authentication`, `forbidden`, `not_found`, `conflict`, `validation`,
 `plan_limit_reached`, `rate_limit`, `server`, `api`), the API's
-`error_type`/`message`/`param`, the `payment_id` (on a 409
+`error_type`/`message`/`param` (a 403 whose `error_type` is `entity_restricted`,
+while staff keep the entity read-only, answers `ApiError::is_entity_restricted`; its
+`kind` stays `forbidden`), the `payment_id` (on a 409
 `duplicate_client_reference`), `limit_kind`/`limit_current`/`limit_max` (on a
 422 `plan_limit_reached`: what the plan caps, the count held and the cap; do
 not retry it), the `request_id`, and `retry_after` for 429s. Transport failures are
