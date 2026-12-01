@@ -159,7 +159,8 @@ resume after a frame from an earlier run. It ends with an error on a refused con
 (`ErrorKind::Forbidden` for the API's 403, which also answers a reconnect to an expired
 session, `ErrorKind::Authentication` for a 401, and on the first connect
 `ErrorKind::RateLimit` or `ErrorKind::Server` too), on a first connect that fails
-(`Error::Connection`), and on a malformed frame. The stream is read on the client's
+(`Error::Connection`), and on a malformed frame (also a line that is not UTF-8 or a
+frame over 4 MiB). The stream is read on the client's
 base URL (an absolute `stream_url` gives only its path), and a redirect is never
 followed, so the key never leaves the API host.
 

@@ -25,7 +25,8 @@ const CHUNK_SIZE: usize = 8 * 1024;
 /// this ends the stream, so a server that never sends a newline cannot
 /// exhaust memory.
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// A refused connect's error body is read up to this size.
+/// A refused connect's error body larger than this is dropped (the error
+/// then carries the status text only).
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
 /// One `webhook` frame of a listen session's stream (beta).
@@ -83,8 +84,9 @@ pub enum ListenerFrame {
 /// - [`Error::Connection`] when the first connect fails;
 /// - [`Error::Api`] with [`ErrorKind::Api`] for a 2xx that is not
 ///   `text/event-stream`, a `webhook` frame without a non-empty `id`,
-///   `event_type`, `event_id` and `body`, or a `listener_closed` frame whose
-///   data is not a JSON object.
+///   `event_type`, `event_id` and `body`, a `listener_closed` frame whose
+///   data is not a JSON object, a line that is not UTF-8, or a frame larger
+///   than 4 MiB (the last two are this SDK's own guards).
 ///
 /// A 429, a 5xx or a transport error after the stream first opened is
 /// retried. Each connection is read on a background thread, which ends at
