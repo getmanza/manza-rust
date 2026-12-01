@@ -61,6 +61,7 @@ client.transfer_authorizer().get()?;
 client.webhook_deliveries().list(endpoint_id, WebhookDeliveryListParams { status: Some("failed".into()), ..Default::default() })?;
 client.webhook_endpoints().retry_failed(endpoint_id)?;
 let listener = client.webhook_listeners().create(&WebhookListenerParams::default())?;
+let stream_url = listener.body["stream_url"].as_str().unwrap_or_default();
 for frame in client.webhook_listeners().stream(stream_url, None)? { /* ListenerFrame::Event | ListenerFrame::Closed */ }
 ```
 

@@ -21,6 +21,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(10);
 const CHUNK_SIZE: usize = 8 * 1024;
+/// A frame (its unfinished line plus the data lines read so far) larger than
+/// this ends the stream, so a server that never sends a newline cannot
+/// exhaust memory.
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// A refused connect's error body is read up to this size.
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
@@ -106,6 +110,7 @@ pub struct WebhookListenerStream {
     read_timeout: Duration,
     /// A connection up this long is healthy and resets the backoff.
     healthy_after: Duration,
+    max_frame_bytes: usize,
     sleep: Box<dyn FnMut(Duration) + Send>,
 }
 
@@ -157,6 +162,7 @@ impl WebhookListenerStream {
             done: false,
             read_timeout: READ_TIMEOUT,
             healthy_after: BACKOFF_MAX,
+            max_frame_bytes: MAX_FRAME_BYTES,
             sleep: Box::new(std::thread::sleep),
         })
     }
@@ -204,7 +210,7 @@ impl WebhookListenerStream {
                 self.opened = true;
                 self.connection = Some(Connection {
                     chunks,
-                    parser: FrameParser::new(self.last_id.clone()),
+                    parser: FrameParser::new(self.last_id.clone(), self.max_frame_bytes),
                     opened_at: Instant::now(),
                     delivered: false,
                 });
@@ -347,7 +353,10 @@ impl Iterator for WebhookListenerStream {
 
 /// Reads a refused connect's body on a background thread, so a body that
 /// stalls after its headers cannot block the iterator past `timeout` (it is
-/// then treated as empty).
+/// then treated as empty). `ureq` offers no per-read deadline and no way to
+/// cancel a read, and a body timeout on the agent would also cut every
+/// healthy stream: the abandoned reader ends when the server closes the
+/// socket.
 fn read_error_body(body: ureq::Body, timeout: Duration) -> Vec<u8> {
     let (sender, received) = mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -436,6 +445,9 @@ fn is_scheme(text: &str) -> bool {
 /// it.
 struct FrameParser {
     last_id: Option<String>,
+    max_frame_bytes: usize,
+    /// The bytes of the data lines of the frame being read.
+    data_bytes: usize,
     buffer: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
@@ -443,9 +455,11 @@ struct FrameParser {
 }
 
 impl FrameParser {
-    fn new(last_id: Option<String>) -> Self {
+    fn new(last_id: Option<String>, max_frame_bytes: usize) -> Self {
         FrameParser {
             last_id,
+            max_frame_bytes,
+            data_bytes: 0,
             buffer: Vec::new(),
             event: None,
             data: Vec::new(),
@@ -463,12 +477,23 @@ impl FrameParser {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            let line = String::from_utf8_lossy(&line);
+            // Never a lossy decode: the body forwarded must be the bytes sent.
+            let line = String::from_utf8(line)
+                .map_err(|_| stream_error(200, "malformed frame: not UTF-8".to_owned()))?;
             if line.is_empty() {
                 self.dispatch(out)?;
             } else {
                 self.field(&line);
             }
+        }
+        if self.buffer.len() + self.data_bytes > self.max_frame_bytes {
+            return Err(stream_error(
+                200,
+                format!(
+                    "malformed frame: larger than {} bytes",
+                    self.max_frame_bytes
+                ),
+            ));
         }
         Ok(())
     }
@@ -481,7 +506,10 @@ impl FrameParser {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match name {
             "event" => self.event = Some(value.to_owned()),
-            "data" => self.data.push(value.to_owned()),
+            "data" => {
+                self.data_bytes += value.len() + 1;
+                self.data.push(value.to_owned());
+            }
             "id" if !value.contains('\0') => self.id = Some(value.to_owned()),
             _ => {}
         }
@@ -505,6 +533,7 @@ impl FrameParser {
         self.last_id = stream_id;
         self.event = None;
         self.data.clear();
+        self.data_bytes = 0;
         Ok(())
     }
 

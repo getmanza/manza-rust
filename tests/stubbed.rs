@@ -85,3 +85,26 @@ fn webhook_listeners_create_sends_every_event_and_no_authorizer_by_default() {
         serde_json::json!({ "events": [], "authorizer": false })
     );
 }
+
+// An empty status is sent too: the API refuses it with a 400 rather than
+// answering an unfiltered list.
+#[test]
+fn webhook_deliveries_list_sends_an_empty_status() {
+    let (_, captured) = answer_once(200, r#"{"data":[],"has_more":false}"#, |client| {
+        client
+            .webhook_deliveries()
+            .list(
+                "we 1",
+                manza::WebhookDeliveryListParams {
+                    status: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .map(|page| page.response)
+    });
+
+    assert_eq!(
+        captured.url,
+        "/api/webhook_endpoints/we%201/deliveries?status=&limit=100"
+    );
+}

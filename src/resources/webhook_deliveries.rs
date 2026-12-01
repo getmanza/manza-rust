@@ -1,7 +1,6 @@
 use crate::client::{encode_component, Client, Response};
 use crate::error::Error;
 use crate::page::{list_page, ListParams, Page};
-use crate::resources::push_if_present;
 
 /// The deliveries of webhooks to an endpoint, and their retries. A row
 /// carries `id`, `endpoint_id`, `event_type`, `event_id` (`null` when the
@@ -37,8 +36,12 @@ impl WebhookDeliveries<'_> {
         endpoint_id: &str,
         params: WebhookDeliveryListParams,
     ) -> Result<Page, Error> {
-        let mut query = Vec::new();
-        push_if_present(&mut query, "status", params.status.as_ref());
+        // Every `Some` is sent, an empty one too: the API answers a value it
+        // does not know with a 400 rather than an unfiltered list.
+        let query = params
+            .status
+            .map(|status| vec![("status".to_owned(), status)])
+            .unwrap_or_default();
         list_page(
             self.client,
             &format!(

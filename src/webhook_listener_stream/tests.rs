@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -36,31 +37,53 @@ impl Request {
 
 struct SseStub {
     base_url: String,
+    address: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl SseStub {
     fn new(scripts: Vec<Script>) -> SseStub {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let base_url = format!("http://{address}");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stopped);
         std::thread::spawn(move || {
             for script in scripts {
                 let Ok((mut socket, _)) = listener.accept() else {
                     return;
                 };
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(request) = read_request(&socket) {
                     recorded.lock().unwrap().push(request);
                 }
                 script(&mut socket);
             }
         });
-        SseStub { base_url, requests }
+        SseStub {
+            base_url,
+            address,
+            requests,
+            stopped,
+        }
     }
 
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Ends the accept thread, and with it the listener, when a test leaves
+/// scripts unused: a connect wakes a pending accept, which sees the flag.
+impl Drop for SseStub {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(200));
     }
 }
 
@@ -657,4 +680,33 @@ fn an_error_body_that_stalls_does_not_block_past_the_read_timeout() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// Never a lossy decode: a body with replaced bytes would no longer be the
+// JSON text the server sent.
+#[test]
+fn ends_with_an_error_on_a_frame_that_is_not_utf8() {
+    let server = SseStub::new(vec![Box::new(|socket: &mut TcpStream| {
+        let _ = socket.write_all(STREAM_HEADER.as_bytes());
+        let _ = socket.write_all(b"id: 1\nevent: webhook\ndata: {\"id\":\"dlv_\xff\"}\n\n");
+    })]);
+    let (stream, _) = stream_for(&server, TOKEN_PATH, None);
+
+    let e = api_error(drain(stream).unwrap_err());
+    assert!(e.message.contains("not UTF-8"), "{}", e.message);
+}
+
+#[test]
+fn ends_with_an_error_on_a_frame_larger_than_the_limit() {
+    let endless = format!("data: {}", "x".repeat(200));
+    let lines = format!("data: {}\ndata: {}\n", "y".repeat(80), "y".repeat(80));
+    let server = SseStub::new(vec![stream(&[&endless]), stream(&[&lines])]);
+
+    for _ in 0..2 {
+        let (mut stream, _) = stream_for(&server, TOKEN_PATH, None);
+        stream.max_frame_bytes = 128;
+
+        let e = api_error(drain(stream).unwrap_err());
+        assert!(e.message.contains("larger than 128 bytes"), "{}", e.message);
+    }
 }
